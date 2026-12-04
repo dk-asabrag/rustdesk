@@ -37,9 +37,28 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $repo = $env:GITHUB_REPOSITORY
           $run = gh api "repos/$repo/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
-          if ($run.head_sha -cne $env:SOURCE_SHA -or $run.conclusion -cne 'success') {
-            throw 'The exact release build must have succeeded'
+          if ($run.head_sha -cne $env:SOURCE_SHA -or $run.status -cne 'completed') {
+            throw 'The exact release build must be complete'
           }
+          $jobs = (gh api "repos/$repo/actions/runs/$env:BUILD_RUN/jobs?per_page=100" | ConvertFrom-Json).jobs
+          $required = @(
+            'build / i686-pc-windows-msvc (windows-2022)',
+            'build / aarch64-pc-windows-msvc',
+            'build / x86_64-pc-windows-msvc',
+            'build / validate-update-metadata-keys',
+            'build / publish-fork-update-metadata'
+          )
+          foreach ($name in $required) {
+            $matching = @($jobs | Where-Object name -CEQ $name)
+            if ($matching.Count -ne 1 -or $matching[0].conclusion -cne 'success') {
+              throw "Required release job did not succeed: $name"
+            }
+          }
+          $unexpected = @($jobs | Where-Object {
+            $_.conclusion -notin @('success', 'skipped') -and
+              !($_.name -clike 'build / build rustdesk ios ipa (*' -and $_.conclusion -ceq 'cancelled')
+          })
+          if ($unexpected.Count) { throw 'Unexpected failure in a release job' }
           $master = gh api "repos/$repo/commits/master" | ConvertFrom-Json
           $source = gh api "repos/$repo/commits/$env:SOURCE_SHA" | ConvertFrom-Json
           if ($master.commit.tree.sha -cne $source.commit.tree.sha) {
@@ -136,7 +155,7 @@ jobs:
           $notes = @'
           Version personnalisée Windows basée sur RustDesk stable 1.5.3, avec quatre correctifs de sécurité et de compilation intégrés. Le serveur rustdesk.anjou.cc et sa clé publique sont conservés.
 
-          La version interne et le tag sont 1.5.4. Les paquets Windows sont couverts par le manifeste de mise à jour signé Ed25519 et ses empreintes SHA-256. Comme pour 1.5.3a, la validation Authenticode est distincte du contrôle Ed25519.
+          La version interne et le tag sont 1.5.4. Les paquets Windows sont couverts par le manifeste de mise à jour signé Ed25519 et ses empreintes SHA-256. Les paquets ne portent pas de signature Authenticode, comme ceux de 1.5.3a. Le job iOS annulé ne produit pas de paquet de release.
 
           Les paquets Linux produits avec une version de paquet 1.5.3 ont été exclus de la release.
 
