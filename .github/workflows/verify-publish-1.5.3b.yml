@@ -1,0 +1,146 @@
+name: Verify and publish 1.5.3b
+on:
+  push:
+    branches: [ops/publish-1.5.3b]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'dk-asabrag/rustdesk'
+    runs-on: windows-2022
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ vars.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
+      SOURCE_SHA: 5be510c6b5e8b4105a7b8e7300a508691d9159e6
+      RELEASE_ID: '468881694'
+      BUILD_RUN: '47298958205'
+      VERSION: '1.5.4'
+    steps:
+      - name: Check out verification tools from the exact release source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+      - name: Verify the draft and preserve misversioned Linux packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $run = gh api "repos/$repo/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($run.head_sha -cne $env:SOURCE_SHA -or $run.conclusion -cne 'success') {
+            throw 'The exact release build must have succeeded'
+          }
+          $master = gh api "repos/$repo/commits/master" | ConvertFrom-Json
+          $source = gh api "repos/$repo/commits/$env:SOURCE_SHA" | ConvertFrom-Json
+          if ($master.commit.tree.sha -cne $source.commit.tree.sha) {
+            throw 'master must contain the verified source tree'
+          }
+          $endpoint = "repos/$repo/releases/$env:RELEASE_ID"
+          $draft = gh api $endpoint | ConvertFrom-Json
+          if (!$draft.draft -or $draft.name -cne '1.5.3b' -or
+              $draft.tag_name -cne $env:VERSION -or $draft.target_commitish -cne $env:SOURCE_SHA) {
+            throw 'The draft does not match the reviewed release'
+          }
+          function Receive-VerifiedAsset($name) {
+            $matching = @($draft.assets | Where-Object name -CEQ $name)
+            if ($matching.Count -ne 1 -or $matching[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+              throw "Missing or unverified asset: $name"
+            }
+            $asset = $matching[0]
+            $path = Join-Path $directory $name
+            gh api "repos/$repo/releases/assets/$($asset.id)" -H 'Accept: application/octet-stream' > $path
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $asset.digest.Substring(7) -or (Get-Item -LiteralPath $path).Length -ne $asset.size) {
+              throw "Asset differs from GitHub digest: $name"
+            }
+            Write-Host "$actual  $name"
+            return $path
+          }
+          $directory = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rustdesk-verified')).FullName
+          $metadata = Receive-VerifiedAsset 'rustdesk-update.json'
+          $signature = Receive-VerifiedAsset 'rustdesk-update.json.sig'
+          $expected = @(
+            "rustdesk-$env:VERSION-x86_64.exe",
+            "rustdesk-$env:VERSION-x86_64.msi",
+            "rustdesk-$env:VERSION-aarch64.exe",
+            "rustdesk-$env:VERSION-aarch64.msi",
+            "rustdesk-$env:VERSION-x86-sciter.exe"
+          )
+          $manifest = Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json
+          $reportedWindows = @($manifest.artifacts | Where-Object platform -CEQ 'windows' | ForEach-Object file_name)
+          if (Compare-Object $expected $reportedWindows -CaseSensitive) {
+            throw 'The manifest does not describe exactly the five expected Windows packages'
+          }
+          $verification = @()
+          foreach ($item in $manifest.artifacts) {
+            if ($item.file_name -cnotmatch '^rustdesk-1\.5\.4-(?:x86_64|aarch64|x86-sciter)\.(?:exe|msi|dmg)$') {
+              throw 'Invalid filename in the update manifest'
+            }
+            $path = Receive-VerifiedAsset $item.file_name
+            $verification += @('--artifact', $path)
+            if ($item.platform -ceq 'windows') {
+              $authenticode = Get-AuthenticodeSignature -LiteralPath $path
+              if ($authenticode.Status -notin @('Valid', 'NotSigned')) {
+                throw "Invalid Authenticode signature on $($item.file_name): $($authenticode.Status)"
+              }
+              Write-Host "Authenticode $($authenticode.Status): $($item.file_name)"
+            }
+          }
+          python res/update/generate_update_metadata.py verify --key-id dk-asabrag-2026-ed25519-main --package-id rustdesk.dk-asabrag --version $env:VERSION --release-id $env:VERSION --release-base-url "https://github.com/$repo/releases/download" --metadata $metadata --signature $signature @verification
+          $misversioned = @($draft.assets | Where-Object name -CMatch '^rustdesk-1\.5\.3(?:[-.]|$)')
+          $preserved = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rustdesk-preserved')).FullName
+          foreach ($item in $misversioned) {
+            if ($item.name -cnotmatch '^rustdesk-1\.5\.3[0-9A-Za-z._-]*\.(?:rpm|AppImage|zst)$') {
+              throw "Unexpected misversioned asset: $($item.name)"
+            }
+            Move-Item -LiteralPath (Receive-VerifiedAsset $item.name) -Destination $preserved
+          }
+          $draft | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rustdesk-draft.json')
+      - name: Back up excluded Linux packages before changing the draft
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: excluded-1.5.3-linux-packages
+          path: ${{ runner.temp }}/rustdesk-preserved
+          if-no-files-found: ignore
+      - name: Publish the verified release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $endpoint = "repos/$repo/releases/$env:RELEASE_ID"
+          $draft = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'rustdesk-draft.json') | ConvertFrom-Json
+          $live = gh api $endpoint | ConvertFrom-Json
+          if (!$live.draft -or $live.name -cne '1.5.3b' -or $live.tag_name -cne $env:VERSION -or
+              $live.target_commitish -cne $env:SOURCE_SHA -or $live.updated_at -cne $draft.updated_at -or
+              (Compare-Object @($draft.assets | ForEach-Object { "$($_.id):$($_.digest)" }) @($live.assets | ForEach-Object { "$($_.id):$($_.digest)" }) -CaseSensitive)) {
+            throw 'The draft changed during verification'
+          }
+          $preserved = Join-Path $env:RUNNER_TEMP 'rustdesk-preserved'
+          foreach ($item in $draft.assets | Where-Object name -CMatch '^rustdesk-1\.5\.3(?:[-.]|$)') {
+            $saved = Join-Path $preserved $item.name
+            $digest = (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ("sha256:$digest" -cne $item.digest) { throw 'The backup does not match the draft' }
+            gh api --method DELETE "repos/$repo/releases/assets/$($item.id)"
+          }
+          $notes = @'
+          Version personnalisée Windows basée sur RustDesk stable 1.5.3, avec quatre correctifs de sécurité et de compilation intégrés. Le serveur rustdesk.anjou.cc et sa clé publique sont conservés.
+
+          La version interne et le tag sont 1.5.4. Les paquets Windows sont couverts par le manifeste de mise à jour signé Ed25519 et ses empreintes SHA-256. Comme pour 1.5.3a, la validation Authenticode est distincte du contrôle Ed25519.
+
+          Les paquets Linux produits avec une version de paquet 1.5.3 ont été exclus de la release.
+
+          Sources : https://github.com/dk-asabrag/rustdesk/commit/5be510c6b5e8b4105a7b8e7300a508691d9159e6
+          Build : https://github.com/dk-asabrag/rustdesk/actions/runs/47298958205
+          '@
+          gh api --method PATCH $endpoint -F draft=false -F prerelease=false -f make_latest=true -f "body=$notes" --jq '.html_url'
