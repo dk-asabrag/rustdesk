@@ -29,7 +29,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
-          python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+          @'
+          cryptography==50.0.0 --hash=sha256:bd1c592e4d5974f0d08d4888e432157adba757c66da0246918e43677fafa2d30
+          cffi==2.1.0 --hash=sha256:c97f080ea627e2863524c5af3836e2270b5f5dfff1f104392b959f8df0c5d384
+          pycparser==3.0 --hash=sha256:b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/rustdesk-verifier-requirements.txt" -Encoding ascii
+          python -m pip install --only-binary=:all: --require-hashes -r $env:RUNNER_TEMP/rustdesk-verifier-requirements.txt
       - name: Verify the draft and preserve misversioned Linux packages
         shell: pwsh
         run: |
