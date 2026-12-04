@@ -1,0 +1,25 @@
+name: Build 1.5.3b
+on:
+  push:
+    branches: [sync/rustdesk-1.5.3b]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-1.5.4
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'dk-asabrag/rustdesk' && github.ref == 'refs/heads/sync/rustdesk-1.5.3b'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: '1.5.4'
+      release-name: '1.5.3b'
+      publish-update-metadata: true
