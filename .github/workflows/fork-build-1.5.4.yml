@@ -1,25 +1,21 @@
-name: Build 1.5.3b
+name: Build 1.5.4
 on:
   push:
-    branches: [sync/rustdesk-1.5.3b]
-  workflow_dispatch:
-
+    branches: [sync/upstream-1.5.4]
 permissions:
   contents: read
-
 concurrency:
-  group: release-1.5.4
+  group: release-staging-upstream-1.5.4
   cancel-in-progress: false
-
 jobs:
   build:
-    if: github.repository == 'dk-asabrag/rustdesk' && github.ref == 'refs/heads/sync/rustdesk-1.5.3b'
+    if: github.repository == 'dk-asabrag/rustdesk'
     permissions:
       contents: write
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
     with:
       upload-artifact: true
-      upload-tag: '1.5.4'
-      release-name: '1.5.3b'
+      upload-tag: 'staging-1.5.4-upstream'
+      release-name: '1.5.4'
       publish-update-metadata: true

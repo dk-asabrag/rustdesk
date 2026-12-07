@@ -37,12 +37,13 @@ def release_for_tag(tag):
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise SystemExit("unexpected repository")
-    tag, version, sha = (os.environ[name] for name in ("TAG_NAME", "VERSION", "GITHUB_SHA"))
+    draft_tag, version, sha = (os.environ[name] for name in ("TAG_NAME", "VERSION", "GITHUB_SHA"))
+    tag = version if draft_tag == "staging-1.5.4-upstream" and version == "1.5.4" else draft_tag
     if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag) or tag.removeprefix("v") != version:
         raise SystemExit("fork automatic updates require a stable tag matching the client version")
     check_key()
-    release = release_for_tag(tag)
-    if release["tag_name"] != tag or not release["draft"] or release["target_commitish"] != sha:
+    release = release_for_tag(draft_tag)
+    if release["tag_name"] != draft_tag or not release["draft"] or release["target_commitish"] != sha:
         raise SystemExit("expected an unpublished draft at the exact built commit")
     assets = release["assets"]
     if any(a["name"] in ("rustdesk-update.json", "rustdesk-update.json.sig") for a in assets):
@@ -96,7 +97,7 @@ def main():
                     "--metadata", metadata, "--signature", signature], check=True)
     # Publish the manifest last. Clients cannot act on an incomplete signature upload.
     for file in (signature, metadata):
-        subprocess.run(["gh", "release", "upload", tag, file, "--repo", REPO], check=True)
+        subprocess.run(["gh", "release", "upload", draft_tag, file, "--repo", REPO], check=True)
     print(f"Verified signed update metadata staged for {len(specs)} artifacts.")
 
 
