@@ -2,7 +2,6 @@ name: Archive and remove old RustDesk releases
 on:
   push:
     branches: [ops/archive-old-releases-20261207]
-    paths: [.github/workflows/archive-old-releases-20261207.yml]
 permissions:
   contents: read
   actions: read
