@@ -3,131 +3,173 @@ on:
   push:
     branches: [ops/replace-release-1.5.4]
 permissions:
-  contents: read
   actions: read
+  contents: write
 concurrency:
   group: publish-fork-1.5.4
   cancel-in-progress: false
-env:
-  REVIEWED_RELEASES: '{"437518085":["1.5.1","2026-11-08T11:11:16Z",[720443518,720513990,720523919,720523921,720523922,720530868,720530869,720530878,720531080,720534520,720536167,720537522,720539077,720561281,720561306,720561421,720569073,720576648,720576649,720579832,720599390,720607414,720633434,720640565,720641382,720643102]],"438532861":["1.5.2","2026-11-09T18:46:37Z",[725242122,725319879,725339856,725340823,725342305,725346413,725362799,725362800,725362802,725365803,725368056,725377206,725377220,725395940,725395941,725395942,725397250,725398950,725399439,725417361,725443135,725443141,725455344,725462198,725464291,725464828,725552690,725560863,725560943,725561012]],"445165000":["1.5.3","2026-11-15T05:57:18Z",[747052902,747052972,749807896,749863851,749866378,749866379,749866380,749868457,749877239,749878342,749884935,749889328,749889940,749889941,749889944,749892772,749893787,749895857,749895859,749895997,749901496,749914107,749919877,749919884,749979720,749985531,749986687,749988478,750002371,750003548]],"468881694":["archive-1.5.4-20261204","2026-12-07T18:57:25Z",[831236984,831330326,831340920,831343207,831343520,831347816,831371312,831383555,831384428,831399368,831399370,831411011,831448449,831448457,831451767,831515223,831544409,831547153,831553773,831559113,831577514,831577583,831578903]],"472435806":["1.5.4","2026-12-07T18:57:27Z",[845977314,846082188,846111137,846114624,846128300,846128751,846143874,846143878,846143884,846153523,846154059,846154062,846154063,846160479,846162404,846162405,846164671,846164676,846167667,846168003,846194940,846312146,846329232,846332496,846336924,846409567,846411516,846411605]]}'
 jobs:
-  backup:
+  publish:
     if: github.repository == 'dk-asabrag/rustdesk'
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ['468881694', '445165000', '438532861', '437518085']
+    timeout-minutes: 12
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_ID: ${{ matrix.release }}
+      RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ vars.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
+      SOURCE_SHA: 86422950bdd387698a8126ed7223677a21beea69
     steps:
-      - name: Save and verify every file in the release
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install pinned verification dependencies
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+      - name: Verify the staged build and replace the release
         shell: bash
         run: |
-          python3 - <<'PY'
+          python - <<'PY'
           import hashlib
           import json
           import os
+          import re
           import subprocess
+          import sys
+          import tempfile
           from pathlib import Path
 
           repo = 'dk-asabrag/rustdesk'
-          release_id = os.environ['RELEASE_ID']
-          expected = json.loads(os.environ['REVIEWED_RELEASES'])[release_id]
-          route = f'repos/{repo}/releases/{release_id}'
-          raw = subprocess.check_output(['gh', 'api', route])
-          release = json.loads(raw)
-          assets = release['assets']
-          if [release['tag_name'], release['updated_at'], sorted(a['id'] for a in assets)] != expected:
-              raise RuntimeError('The release changed since review')
+          version = '1.5.4'
+          source = os.environ['SOURCE_SHA']
+          previous_source = '5be510c6b5e8b4105a7b8e7300a508691d9159e6'
+          previous = 'releases/468881694'
+          staging = 'releases/472435806'
+          archive = 'archive-1.5.4-20261204'
+          tag = 'git/ref/tags/1.5.4'
+          tag_patch = 'git/refs/tags/1.5.4'
+          build = 'actions/runs/47844992379'
 
-          backup = Path('release-backup')
-          packages = backup / 'assets'
-          packages.mkdir(parents=True)
-          (backup / 'release.json').write_bytes(raw)
-          for asset in assets:
-              name = asset['name']
-              if not name or Path(name).name != name or name in ('.', '..'):
-                  raise RuntimeError('Unsafe release asset name')
-              path = packages / name
-              with path.open('xb') as output:
-                  subprocess.run(['gh', 'api', f"repos/{repo}/releases/assets/{asset['id']}",
-                                  '-H', 'Accept: application/octet-stream'], stdout=output, check=True)
-              with path.open('rb') as downloaded:
-                  digest = hashlib.file_digest(downloaded, 'sha256').hexdigest()
-              if asset['digest'] != f'sha256:{digest}' or path.stat().st_size != asset['size']:
-                  raise RuntimeError(f'Backup verification failed for {name}')
-          print(f'Verified {len(assets)} files for release {release_id}')
-          PY
-      - name: Upload the verified backup
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: rustdesk-release-backup-${{ matrix.release }}
-          path: release-backup/
-          retention-days: 90
-          compression-level: 0
-          if-no-files-found: error
-  remove:
-    needs: backup
-    if: github.repository == 'dk-asabrag/rustdesk'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - name: Confirm all backups and remove the old releases
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
+          def api(path, method='GET', **fields):
+              args = ['gh', 'api', f'repos/{repo}/{path}', '--method', method]
+              if fields:
+                  return json.loads(subprocess.check_output(
+                      [*args, '--input', '-'], input=json.dumps(fields), text=True))
+              return json.loads(subprocess.check_output(args))
 
-          repo = 'dk-asabrag/rustdesk'
-          stable_id = '472435806'
-          stable_sha = '86422950bdd387698a8126ed7223677a21beea69'
-          reviewed = json.loads(os.environ['REVIEWED_RELEASES'])
-          old_ids = ['468881694', '445165000', '438532861', '437518085']
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
 
-          def api(path, method='GET'):
-              raw = subprocess.check_output(['gh', 'api', '--method', method, f'repos/{repo}/{path}'])
-              return json.loads(raw) if raw else None
+          def asset_map(release):
+              assets = {asset['name']: asset for asset in release['assets']}
+              require(len(assets) == len(release['assets']), 'Duplicate release asset names')
+              return assets
 
-          def snapshot(release):
-              return [release['tag_name'], release['updated_at'], sorted(a['id'] for a in release['assets'])]
+          def fingerprints(release):
+              return {name: (asset['id'], asset['digest'], asset['size'])
+                      for name, asset in asset_map(release).items()}
 
-          def verify_stable():
-              current = api('releases/latest')
-              tag = api('git/ref/tags/1.5.4')
-              if (str(current['id']) != stable_id or current['draft'] or current['prerelease']
-                      or snapshot(current) != reviewed[stable_id] or tag['object']['sha'] != stable_sha):
-                  raise RuntimeError('The stable 1.5.4 release differs from the reviewed version')
-              if not {'rustdesk-update.json', 'rustdesk-update.json.sig'} <= {
-                      asset['name'] for asset in current['assets']}:
-                  raise RuntimeError('The signed update files are missing')
+          old, draft, run = api(previous), api(staging), api(build)
+          require(old['tag_name'] == version and not old['draft'] and not old['immutable']
+                  and old['name'] == '1.5.3b' and api(tag)['object']['sha'] == previous_source,
+                  'The public release changed since review')
+          require(draft['draft'] and draft['tag_name'] == 'staging-1.5.4-upstream'
+                  and draft['target_commitish'] == source and len(draft['assets']) == 28,
+                  'The draft is not the reviewed build')
+          require(run['head_sha'] == source and run['status'] == 'completed', 'Unexpected build source or status')
+          jobs = api(f'{build}/jobs?per_page=100')['jobs']
+          required = {
+              'build / i686-pc-windows-msvc (windows-2022)', 'build / aarch64-pc-windows-msvc',
+              'build / x86_64-pc-windows-msvc', 'build / validate-update-metadata-keys',
+              'build / publish-fork-update-metadata', 'build / x86_64-apple-darwin',
+          }
+          require(required <= {job['name'] for job in jobs if job['conclusion'] == 'success'},
+                  'A required build or signing job failed')
+          allowed_cancellations = {'build / aarch64-apple-darwin',
+              'build / build rustdesk ios ipa (aarch64, aarch64-apple-ios, macos-latest, arm64-ios)'}
+          require(all(job['conclusion'] in ('success', 'skipped') or
+                      (job['conclusion'] == 'cancelled' and job['name'] in allowed_cancellations)
+                      for job in jobs), 'Unexpected build failure')
+          require(api('commits/master')['commit']['tree']['sha'] ==
+                  api(f'commits/{source}')['commit']['tree']['sha'], 'Build differs from master')
 
-          verify_stable()
-          artifacts = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts?per_page=100")['artifacts']
-          valid = {item['name'] for item in artifacts if not item['expired'] and item['size_in_bytes'] > 0}
-          if not {f'rustdesk-release-backup-{release_id}' for release_id in old_ids} <= valid:
-              raise RuntimeError('One or more release backups are unavailable')
+          assets = asset_map(draft)
+          require(all(re.fullmatch('sha256:[0-9a-f]{64}', asset['digest'] or '')
+                      and asset['state'] == 'uploaded' and asset['size'] > 0
+                      and asset['created_at'] >= run['created_at'] for asset in assets.values()),
+                  'Staging contains an invalid or stale asset')
+          require(all(name.startswith('rustdesk-1.5.4-') or name in {
+                      'rustdesk-update.json', 'rustdesk-update.json.sig', 'rustdesk.sbom.json'}
+                      for name in assets), 'Unexpected asset version or name')
 
-          for release_id in old_ids:
-              live = api(f'releases/{release_id}')
-              if snapshot(live) != reviewed[release_id]:
-                  raise RuntimeError(f'Release {release_id} changed since backup')
-          for release_id in old_ids:
-              api(f'releases/{release_id}', 'DELETE')
-              print(f'Removed old release {release_id}')
+          with tempfile.TemporaryDirectory() as work:
+              def retrieve(name):
+                  asset = assets[name]
+                  path = Path(work) / name
+                  with path.open('wb') as output:
+                      subprocess.run(['gh', 'api', f"repos/{repo}/releases/assets/{asset['id']}",
+                                      '-H', 'Accept: application/octet-stream'], stdout=output, check=True)
+                  with path.open('rb') as downloaded:
+                      digest = hashlib.file_digest(downloaded, 'sha256').hexdigest()
+                  require(path.stat().st_size == asset['size'] and f'sha256:{digest}' == asset['digest'],
+                          f'Downloaded asset differs from the release digest: {name}')
+                  return path
 
-          verify_stable()
-          remaining = api('releases?per_page=100')
-          if any(str(release['id']) in old_ids for release in remaining):
-              raise RuntimeError('An old release is still listed')
-          print('The stable 1.5.4 release and its signed update files are available.')
+              metadata, signature = retrieve('rustdesk-update.json'), retrieve('rustdesk-update.json.sig')
+              names = [
+                  f'rustdesk-{version}-{suffix}' for suffix in (
+                      'x86_64.exe', 'x86_64.msi', 'aarch64.exe', 'aarch64.msi', 'x86-sciter.exe', 'x86_64.dmg')
+              ]
+              manifest = json.loads(metadata.read_bytes())
+              require(sorted(item['file_name'] for item in manifest['artifacts']) == sorted(names),
+                      'Unexpected signed package list')
+              verify = [sys.executable, 'res/update/generate_update_metadata.py', 'verify',
+                        '--key-id', 'dk-asabrag-2026-ed25519-main', '--package-id', 'rustdesk.dk-asabrag',
+                        '--version', version, '--release-id', version, '--release-base-url',
+                        f'https://github.com/{repo}/releases/download', '--metadata', str(metadata),
+                        '--signature', str(signature)]
+              for name in names:
+                  verify.extend(('--artifact', str(retrieve(name))))
+              subprocess.run(verify, check=True)
+
+          require(api(staging)['draft'] and fingerprints(api(staging)) == fingerprints(draft)
+                  and api(previous)['updated_at'] == old['updated_at']
+                  and api(tag)['object']['sha'] == previous_source, 'Release changed during verification')
+          api('git/refs', 'POST', ref=f'refs/tags/{archive}', sha=previous_source)
+
+          notes = (
+              'Édition personnalisée basée sur RustDesk stable 1.5.4. Serveur intégré '
+              'rustdesk.anjou.cc et mises à jour signées Ed25519 pour les paquets Windows '
+              'et macOS Intel. Les paquets Linux et Android figurent dans les téléchargements.\n\n'
+              'Les builds macOS Apple Silicon et iOS ont été annulés. Les installations '
+              'qui utilisent déjà le numéro 1.5.4 doivent installer ce build manuellement.\n\n'
+              f'[Sources](https://github.com/{repo}/commit/{source}) · '
+              f'[Compilation](https://github.com/{repo}/actions/runs/47844992379)'
+          )
+          try:
+              saved = api(previous, 'PATCH', tag_name=archive, target_commitish=previous_source,
+                          draft=True, make_latest='false')
+              require(saved['tag_name'] == archive and saved['draft']
+                      and fingerprints(saved) == fingerprints(old), 'Backup release was not preserved')
+              api(tag_patch, 'PATCH', sha=source, force=True)
+              require(api(tag)['object']['sha'] == source, 'Stable tag does not match the build')
+              api(staging, 'PATCH', tag_name=version, target_commitish=source, name=version,
+                  body=notes, draft=False, prerelease=False, make_latest='true')
+          except Exception:
+              if api(staging)['draft']:
+                  if api(tag)['object']['sha'] == source:
+                      api(tag_patch, 'PATCH', sha=previous_source, force=True)
+                  if api(previous)['tag_name'] == archive:
+                      api(previous, 'PATCH', tag_name=version, target_commitish=previous_source,
+                          draft=False, prerelease=False, make_latest='true')
+              raise
+
+          live = api('releases/latest')
+          require(live['id'] == draft['id'] and live['tag_name'] == version
+                  and not live['draft'] and fingerprints(live) == fingerprints(draft)
+                  and api(tag)['object']['sha'] == source, 'Public release verification failed')
+          print(live['html_url'])
           PY
