@@ -1,0 +1,173 @@
+name: Verify and publish 1.5.4
+on:
+  push:
+    branches: [ops/replace-release-1.5.4]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-fork-1.5.4
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'dk-asabrag/rustdesk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUSTDESK_UPDATE_ED25519_PUBLIC_KEY: ${{ vars.RUSTDESK_UPDATE_ED25519_PUBLIC_KEY }}
+      SOURCE_SHA: 86422950bdd387698a8126ed7223677a21beea69
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --only-binary=:all: --require-hashes -r res/update/update_metadata_requirements.txt
+      - name: Verify the staged build and replace the release
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          repo = 'dk-asabrag/rustdesk'
+          version = '1.5.4'
+          source = os.environ['SOURCE_SHA']
+          previous_source = '5be510c6b5e8b4105a7b8e7300a508691d9159e6'
+          previous = 'releases/468881694'
+          staging = 'releases/472435806'
+          archive = 'archive-1.5.4-20261204'
+          tag = 'git/ref/tags/1.5.4'
+          tag_patch = 'git/refs/tags/1.5.4'
+          build = 'actions/runs/47844992379'
+
+          def api(path, method='GET', **fields):
+              args = ['gh', 'api', f'repos/{repo}/{path}', '--method', method]
+              if fields:
+                  return json.loads(subprocess.check_output(
+                      [*args, '--input', '-'], input=json.dumps(fields), text=True))
+              return json.loads(subprocess.check_output(args))
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def asset_map(release):
+              assets = {asset['name']: asset for asset in release['assets']}
+              require(len(assets) == len(release['assets']), 'Duplicate release asset names')
+              return assets
+
+          def fingerprints(release):
+              return {name: (asset['id'], asset['digest'], asset['size'])
+                      for name, asset in asset_map(release).items()}
+
+          old, draft, run = api(previous), api(staging), api(build)
+          require(old['tag_name'] == version and not old['draft'] and not old['immutable']
+                  and old['name'] == '1.5.3b' and api(tag)['object']['sha'] == previous_source,
+                  'The public release changed since review')
+          require(draft['draft'] and draft['tag_name'] == 'staging-1.5.4-upstream'
+                  and draft['target_commitish'] == source and len(draft['assets']) == 28,
+                  'The draft is not the reviewed build')
+          require(run['head_sha'] == source and run['status'] == 'completed', 'Unexpected build source or status')
+          jobs = api(f'{build}/jobs?per_page=100')['jobs']
+          required = {
+              'build / i686-pc-windows-msvc (windows-2022)', 'build / aarch64-pc-windows-msvc',
+              'build / x86_64-pc-windows-msvc', 'build / validate-update-metadata-keys',
+              'build / publish-fork-update-metadata', 'build / x86_64-apple-darwin',
+          }
+          require(required <= {job['name'] for job in jobs if job['conclusion'] == 'success'},
+                  'A required build or signing job failed')
+          allowed_cancellations = {'build / aarch64-apple-darwin',
+              'build / build rustdesk ios ipa (aarch64, aarch64-apple-ios, macos-latest, arm64-ios)'}
+          require(all(job['conclusion'] in ('success', 'skipped') or
+                      (job['conclusion'] == 'cancelled' and job['name'] in allowed_cancellations)
+                      for job in jobs), 'Unexpected build failure')
+          require(api('commits/master')['commit']['tree']['sha'] ==
+                  api(f'commits/{source}')['commit']['tree']['sha'], 'Build differs from master')
+
+          assets = asset_map(draft)
+          require(all(re.fullmatch('sha256:[0-9a-f]{64}', asset['digest'] or '')
+                      and asset['state'] == 'uploaded' and asset['size'] > 0
+                      and asset['created_at'] >= run['created_at'] for asset in assets.values()),
+                  'Staging contains an invalid or stale asset')
+          require(all(name.startswith('rustdesk-1.5.4-') or name in {
+                      'rustdesk-update.json', 'rustdesk-update.json.sig', 'rustdesk.sbom.json'}
+                      for name in assets), 'Unexpected asset version or name')
+
+          with tempfile.TemporaryDirectory() as work:
+              def retrieve(name):
+                  asset = assets[name]
+                  path = Path(work) / name
+                  with path.open('wb') as output:
+                      subprocess.run(['gh', 'api', f"repos/{repo}/releases/assets/{asset['id']}",
+                                      '-H', 'Accept: application/octet-stream'], stdout=output, check=True)
+                  with path.open('rb') as downloaded:
+                      digest = hashlib.file_digest(downloaded, 'sha256').hexdigest()
+                  require(path.stat().st_size == asset['size'] and f'sha256:{digest}' == asset['digest'],
+                          f'Downloaded asset differs from the release digest: {name}')
+                  return path
+
+              metadata, signature = retrieve('rustdesk-update.json'), retrieve('rustdesk-update.json.sig')
+              names = [
+                  f'rustdesk-{version}-{suffix}' for suffix in (
+                      'x86_64.exe', 'x86_64.msi', 'aarch64.exe', 'aarch64.msi', 'x86-sciter.exe', 'x86_64.dmg')
+              ]
+              manifest = json.loads(metadata.read_bytes())
+              require(sorted(item['file_name'] for item in manifest['artifacts']) == sorted(names),
+                      'Unexpected signed package list')
+              verify = [sys.executable, 'res/update/generate_update_metadata.py', 'verify',
+                        '--key-id', 'dk-asabrag-2026-ed25519-main', '--package-id', 'rustdesk.dk-asabrag',
+                        '--version', version, '--release-id', version, '--release-base-url',
+                        f'https://github.com/{repo}/releases/download', '--metadata', str(metadata),
+                        '--signature', str(signature)]
+              for name in names:
+                  verify.extend(('--artifact', str(retrieve(name))))
+              subprocess.run(verify, check=True)
+
+          require(api(staging)['draft'] and fingerprints(api(staging)) == fingerprints(draft)
+                  and api(previous)['updated_at'] == old['updated_at']
+                  and api(tag)['object']['sha'] == previous_source, 'Release changed during verification')
+          api('git/refs', 'POST', ref=f'refs/tags/{archive}', sha=previous_source)
+
+          notes = (
+              'Édition personnalisée basée sur RustDesk stable 1.5.4. Serveur intégré '
+              'rustdesk.anjou.cc et mises à jour signées Ed25519 pour les paquets Windows '
+              'et macOS Intel. Les paquets Linux et Android figurent dans les téléchargements.\n\n'
+              'Les builds macOS Apple Silicon et iOS ont été annulés. Les installations '
+              'qui utilisent déjà le numéro 1.5.4 doivent installer ce build manuellement.\n\n'
+              f'[Sources](https://github.com/{repo}/commit/{source}) · '
+              f'[Compilation](https://github.com/{repo}/actions/runs/47844992379)'
+          )
+          try:
+              saved = api(previous, 'PATCH', tag_name=archive, target_commitish=previous_source,
+                          draft=True, make_latest='false')
+              require(saved['tag_name'] == archive and saved['draft']
+                      and fingerprints(saved) == fingerprints(old), 'Backup release was not preserved')
+              api(tag_patch, 'PATCH', sha=source, force=True)
+              require(api(tag)['object']['sha'] == source, 'Stable tag does not match the build')
+              api(staging, 'PATCH', tag_name=version, target_commitish=source, name=version,
+                  body=notes, draft=False, prerelease=False, make_latest='true')
+          except Exception:
+              if api(staging)['draft']:
+                  if api(tag)['object']['sha'] == source:
+                      api(tag_patch, 'PATCH', sha=previous_source, force=True)
+                  if api(previous)['tag_name'] == archive:
+                      api(previous, 'PATCH', tag_name=version, target_commitish=previous_source,
+                          draft=False, prerelease=False, make_latest='true')
+              raise
+
+          live = api('releases/latest')
+          require(live['id'] == draft['id'] and live['tag_name'] == version
+                  and not live['draft'] and fingerprints(live) == fingerprints(draft)
+                  and api(tag)['object']['sha'] == source, 'Public release verification failed')
+          print(live['html_url'])
+          PY
