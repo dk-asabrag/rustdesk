@@ -6,6 +6,10 @@ The custom client queries only the latest published stable release of dk-asabrag
 
 On the first launch of the new client, automatic updates are enabled once in the local configuration. Later user changes to this setting are respected. No server address, server key or hbb_common revision changes are required.
 
+The desktop **Update** button uses the signed package from the release found by the fork. The **Download** and **Changelog** links open that same release, including the download link in the legacy Sciter client.
+
+Every update delivered through the client must have a numerically higher version than the installed build. The previous custom release titled 1.5.3b already reported version 1.5.4 internally. Moving from that build to the refreshed 1.5.4 requires a manual installation from the fork's release page.
+
 ## One-time signing setup
 
 Only the repository owner can configure Actions secrets. The connected GitHub tool cannot administer repository secrets. Never paste the private seed into a chat or commit it.
