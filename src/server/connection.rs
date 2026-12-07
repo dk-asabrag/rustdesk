@@ -75,6 +75,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
+#[cfg(target_os = "linux")]
+mod linux_terminal;
 mod trusted_devices;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -226,6 +228,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     x == 0
 }
 
+async fn wait_for_peer_close(stream: &mut Stream, is_kcp: bool) {
+    // KCP uses a loopback TCP stream and can wait until the timeout when its endpoint stops.
+    let timeout_secs = if is_kcp || stream.is_webrtc() { 1 } else { 10 };
+    let _ = time::timeout(Duration::from_secs(timeout_secs), async {
+        while let Some(Ok(_)) = stream.next().await {}
+    })
+    .await;
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str) -> bool {
     cfg!(target_os = "windows") && is_terminal && !os_login_username.trim().is_empty()
@@ -355,10 +366,10 @@ impl TerminalUserToken {
         }
     }
 }
-pub struct Connection {
+pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
-    stream: super::Stream,
+    stream: &'a mut Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -385,6 +396,12 @@ pub struct Connection {
     recording: bool,
     block_input: bool,
     privacy_mode: bool,
+    // Dropping the receiver cancels the pending activation.
+    #[cfg(windows)]
+    privacy_preparation: Option<(
+        String,
+        hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
+    )>,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -430,6 +447,7 @@ pub struct Connection {
     #[cfg(not(any(target_os = "ios")))]
     pressed_modifiers: HashSet<rdev::Key>,
     closed: bool,
+    sent_final_message: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     start_cm_ipc_para: Option<StartCmIpcPara>,
     auto_disconnect_timer: Option<(Instant, u64)>,
@@ -523,18 +541,41 @@ fn drm_can_serve_login_screen() -> bool {
     false
 }
 
-impl Connection {
+impl Connection<'_> {
     pub async fn start(
         addr: SocketAddr,
-        stream: super::Stream,
+        mut stream: super::Stream,
         id: i32,
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
     ) {
+        // The admission place stays held while the transport drains, unless a newer
+        // connection needs it.
+        let is_kcp = meta.is_kcp;
+        let (wait_for_close, unauthorized) =
+            Self::_start(addr, &mut stream, id, server, meta, unauthorized).await;
+        if wait_for_close {
+            // Only the transport is needed here. Session cleanup must not wait for the peer.
+            tokio::select! {
+                _ = wait_for_peer_close(&mut stream, is_kcp) => {}
+                _ = unauthorized_evicted(&unauthorized) => {}
+            }
+        }
+    }
+
+    async fn _start(
+        addr: SocketAddr,
+        stream: &mut Stream,
+        id: i32,
+        server: super::ServerPtrWeak,
+        meta: super::ConnectionMeta,
+        unauthorized: UnauthorizedID,
+    ) -> (bool, Option<UnauthorizedID>) {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            is_kcp,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -564,7 +605,7 @@ impl Connection {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
-        let mut conn = Self {
+        let mut conn = Connection {
             inner: ConnInner {
                 id,
                 tx: Some(tx),
@@ -600,6 +641,8 @@ impl Connection {
             recording: Self::permission(keys::OPTION_ENABLE_RECORD_SESSION, &control_permissions),
             block_input: Self::permission(keys::OPTION_ENABLE_BLOCK_INPUT, &control_permissions),
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
+            #[cfg(windows)]
+            privacy_preparation: None,
             control_permissions,
             last_test_delay: None,
             network_delay: 0,
@@ -637,6 +680,7 @@ impl Connection {
             #[cfg(not(any(target_os = "ios")))]
             pressed_modifiers: Default::default(),
             closed: false,
+            sent_final_message: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             start_cm_ipc_para: Some(StartCmIpcPara {
                 rx_to_cm,
@@ -668,7 +712,7 @@ impl Connection {
             conn.closed = true;
             // sleep to ensure msg got received.
             sleep(1.).await;
-            return;
+            return (false, None);
         }
         #[cfg(target_os = "android")]
         start_channel(rx_to_cm, tx_from_cm);
@@ -735,6 +779,7 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut manual_disconnect = false;
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -766,6 +811,7 @@ impl Connection {
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
                             conn.file_transferred = false; //seen
+                            manual_disconnect = true;
                             conn.send_close_reason_no_retry("").await;
                             conn.on_close("connection manager", true).await;
                             break;
@@ -802,10 +848,15 @@ impl Connection {
                         }
                         ipc::Data::SwitchPermission{name, enabled} => {
                             log::info!("Change permission {} -> {}", name, enabled);
+                            // Android broadcasts these to every connection; only remote sessions use them.
+                            if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
+                                continue;
+                            }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
                                 conn.send_permission(Permission::Keyboard, enabled).await;
-                                if let Some(s) = conn.server.upgrade() {
+                                // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
+                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
                                         super::clipboard_service::NAME,
                                         conn.inner.clone(), conn.can_sub_clipboard_service());
@@ -822,7 +873,7 @@ impl Connection {
                             } else if &name == "clipboard" {
                                 conn.clipboard = enabled;
                                 conn.send_permission(Permission::Clipboard, enabled).await;
-                                if let Some(s) = conn.server.upgrade() {
+                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
                                         super::clipboard_service::NAME,
                                         conn.inner.clone(), conn.can_sub_clipboard_service());
@@ -853,7 +904,7 @@ impl Connection {
                                     conn.try_empty_file_clipboard();
                                 }
                                 #[cfg(feature = "unix-file-copy-paste")]
-                                if let Some(s) = conn.server.upgrade() {
+                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
                                         super::clipboard_service::FILE_NAME,
                                         conn.inner.clone(),
@@ -870,6 +921,10 @@ impl Connection {
                                 conn.block_input = enabled;
                                 conn.send_permission(Permission::BlockInput, enabled).await;
                             } else if &name == "privacy_mode" {
+                                #[cfg(windows)]
+                                if !enabled {
+                                    conn.privacy_preparation = None;
+                                }
                                 // Keep permission state and runtime state consistent:
                                 // when revoking the permission, try to leave privacy mode first.
                                 // Otherwise we could end up in an inconsistent state where
@@ -942,6 +997,8 @@ impl Connection {
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
+                            #[cfg(windows)]
+                            conn.privacy_preparation.take();
                             let msg_out = match state {
                                 privacy_mode::PrivacyModeState::OffSucceeded => {
                                     crate::common::make_privacy_mode_msg(
@@ -1054,7 +1111,7 @@ impl Connection {
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        match fs::handle_read_jobs(&mut conn.read_jobs, &mut conn.stream).await {
+                        match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
                             Ok(log) => {
                                 if !log.is_empty() {
                                     conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
@@ -1071,6 +1128,7 @@ impl Connection {
                 }
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
+                        manual_disconnect = true;
                         conn.send_close_reason_no_retry("Closed manually by web console").await;
                         conn.on_close("web console", true).await;
                         break;
@@ -1151,12 +1209,22 @@ impl Connection {
                 Some(data) = rx_from_authed.recv() => {
                     match data {
                         ipc::Data::Close => {
-                            conn.send(crate::common::make_privacy_mode_msg(
+                            conn.send_before_close(crate::common::make_privacy_mode_msg(
                                 back_notification::PrivacyModeState::PrvOnByOther,
                                 String::new(),
                             )).await;
                             conn.on_close("privacy mode", false).await;
                             break;
+                        }
+                        #[cfg(windows)]
+                        ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
+                            if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
+                                conn.privacy_preparation = None;
+                                conn.send(crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOffUnknown,
+                                    impl_key,
+                                )).await;
+                            }
                         }
                         #[cfg(all(target_os = "windows", feature = "flutter"))]
                         ipc::Data::PrinterData(data) => {
@@ -1172,6 +1240,11 @@ impl Connection {
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(windows)]
+                    if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
+                        let impl_key = impl_key.clone();
+                        conn.turn_on_privacy(impl_key).await;
+                    }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1248,6 +1321,10 @@ impl Connection {
         }
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
+        (
+            conn.should_wait_for_peer_close(is_kcp, manual_disconnect),
+            conn.unauthorized_id.take(),
+        )
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1279,6 +1356,7 @@ impl Connection {
                         if press {
                             msg.down = true;
                         }
+                        CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         handle_key(&msg);
                         if press {
                             msg.down = false;
@@ -1412,7 +1490,7 @@ impl Connection {
 
     async fn check_privacy_mode_on(&mut self) -> bool {
         if privacy_mode::is_in_privacy_mode() {
-            self.send_login_error("Someone turns on privacy mode, exit")
+            self.send_login_error_before_close("Someone turns on privacy mode, exit")
                 .await;
             false
         } else {
@@ -1460,13 +1538,15 @@ impl Connection {
         self.decay_id_whitelist_failures();
         let (failure, res) = self.check_failure(FAILURE_IDX_ID_WHITELIST).await;
         if !res {
+            // check_failure sent the error; its other callers keep the connection open.
+            self.sent_final_message = true;
             return false;
         }
         if id_whitelist_allows(&id_whitelist, &self.lr.my_id) {
             return true;
         }
         self.update_failure(failure, false, FAILURE_IDX_ID_WHITELIST);
-        self.send_login_error("Your ID is blocked by the peer")
+        self.send_login_error_before_close("Your ID is blocked by the peer")
             .await;
         self.post_alarm_audit(
             AlarmAuditType::IdWhitelist,
@@ -1804,7 +1884,7 @@ impl Connection {
             return true;
         };
         if pf.multiplex {
-            crate::port_forward_mux::cap_packet_size(&mut self.stream);
+            crate::port_forward_mux::cap_packet_size(self.stream);
             // `inner.tx` is set for the connection's whole life; `None` here is
             // unreachable, and refusing the login is the only honest answer.
             self.port_forward_mux = self.inner.tx.clone().map(|tx| {
@@ -1825,7 +1905,7 @@ impl Connection {
                 if is_rdp {
                     addr = "RDP".to_owned();
                 }
-                self.send_login_error(format!(
+                self.send_login_error_before_close(format!(
                     "Failed to access remote {}. Please make sure it is reachable/open.",
                     addr
                 ))
@@ -1837,7 +1917,7 @@ impl Connection {
                 if is_rdp {
                     addr = "RDP".to_owned();
                 }
-                self.send_login_error(format!(
+                self.send_login_error_before_close(format!(
                     "Failed to access remote {}. Please make sure it is reachable/open.",
                     addr
                 ))
@@ -2023,6 +2103,10 @@ impl Connection {
         {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
+        #[cfg(target_os = "macos")]
+        if camera::is_camera_supported() {
+            platform_additions.insert("support_view_camera".into(), json!(true));
+        }
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
@@ -2048,7 +2132,9 @@ impl Connection {
         if self.is_remote() {
             let mut msg = "".to_string();
             #[cfg(feature = "drm")]
-            if !crate::platform::linux::is_x11_for_drm() {
+            if crate::platform::linux::drm_capture_enabled()
+                && !crate::platform::linux::is_x11_for_drm()
+            {
                 super::drm_capturer::settle_unknown_availability().await;
             }
             // Refuse only while nothing can capture a Wayland greeter: the DRM path can.
@@ -2118,7 +2204,25 @@ impl Connection {
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
 
-            pi.displays = camera::Cameras::all_info().unwrap_or(Vec::new());
+            // On macOS this can block for up to 30s waiting on the camera permission prompt, so
+            // keep it off the Tokio worker.
+            #[cfg(target_os = "macos")]
+            {
+                pi.displays = tokio::task::spawn_blocking(camera::Cameras::all_info)
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::error!("camera all_info task panicked: {}", e);
+                        Ok(Vec::new())
+                    })
+                    .unwrap_or_else(|e| {
+                        log::error!("camera all_info error: {}", e);
+                        Vec::new()
+                    });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                pi.displays = camera::Cameras::all_info().unwrap_or(Vec::new());
+            }
             pi.current_display = camera::PRIMARY_CAMERA_IDX as _;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -2140,13 +2244,20 @@ impl Connection {
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
-            if let Some(msg_out) = super::display_service::is_inited_msg() {
-                self.send(msg_out).await;
-            }
+            let select_screen_msg = super::display_service::is_inited_msg();
 
             try_activate_screen();
 
-            match super::display_service::update_get_sync_displays_on_login().await {
+            let displays_on_login = match select_screen_msg {
+                Some(msg_out) => {
+                    super::display_service::update_get_sync_displays_on_login_with_msg(
+                        self.send(msg_out),
+                    )
+                    .await
+                }
+                None => super::display_service::update_get_sync_displays_on_login().await,
+            };
+            match displays_on_login {
                 Err(err) => {
                     res.set_error(format!("{}", err));
                 }
@@ -2424,6 +2535,24 @@ impl Connection {
             self.lr.trusted_device_v2_supported && self.trusted_device.is_some();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+    }
+
+    async fn send_login_error_before_close<T: std::string::ToString>(&mut self, err: T) {
+        let mut msg_out = Message::new();
+        let mut res = LoginResponse::new();
+        res.set_error(err.to_string());
+        res.trusted_device_v2_supported =
+            self.lr.trusted_device_v2_supported && self.trusted_device.is_some();
+        msg_out.set_login_response(res);
+        self.send_before_close(msg_out).await;
+    }
+
+    /// For the last message before the connection closes, so WebRTC and KCP get to deliver it.
+    async fn send_before_close(&mut self, msg: Message) {
+        match self.stream.send(&msg).await {
+            Ok(()) => self.sent_final_message = true,
+            Err(err) => log::debug!("Failed to send the last message before closing: {err}"),
+        }
     }
 
     #[inline]
@@ -2838,7 +2967,8 @@ impl Connection {
                     Self::login_scope_kind(&self.lr),
                     Self::login_scope_kind(lr),
                 );
-                self.send_login_error("Connection not allowed").await;
+                self.send_login_error_before_close("Connection not allowed")
+                    .await;
                 false
             }
             Some(_) => true,
@@ -2993,7 +3123,7 @@ impl Connection {
 
             if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
             {
-                self.send_login_error(crate::client::LOGIN_MSG_OFFLINE)
+                self.send_login_error_before_close(crate::client::LOGIN_MSG_OFFLINE)
                     .await;
                 return false;
             }
@@ -3161,7 +3291,8 @@ impl Connection {
                                 log::warn!(
                                     "Rejected switch sides response for non-remote-desktop session; closing connection"
                                 );
-                                self.send_login_error("Connection not allowed").await;
+                                self.send_login_error_before_close("Connection not allowed")
+                                    .await;
                                 return false;
                             }
                             self.reset_session_scope_for_login();
@@ -3196,6 +3327,11 @@ impl Connection {
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
                     if self.is_authed_view_camera_conn() {
+                        return true;
+                    }
+                    #[cfg(target_os = "android")]
+                    if !self.peer_keyboard_enabled() {
+                        self.update_auto_disconnect_timer();
                         return true;
                     }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -3235,6 +3371,11 @@ impl Connection {
                 }
                 Some(message::Union::PointerDeviceEvent(pde)) => {
                     if self.is_authed_view_camera_conn() {
+                        return true;
+                    }
+                    #[cfg(target_os = "android")]
+                    if !self.peer_keyboard_enabled() {
+                        self.update_auto_disconnect_timer();
                         return true;
                     }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -3277,6 +3418,9 @@ impl Connection {
                 #[cfg(any(target_os = "android"))]
                 Some(message::Union::KeyEvent(mut me)) => {
                     if self.is_authed_view_camera_conn() {
+                        return true;
+                    }
+                    if !self.peer_keyboard_enabled() {
                         return true;
                     }
                     let key = match me.mode.enum_value() {
@@ -3335,9 +3479,6 @@ impl Connection {
                         return true;
                     }
                     if self.peer_keyboard_enabled() {
-                        if is_enter(&me) {
-                            CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        }
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
 
@@ -4133,7 +4274,7 @@ impl Connection {
         true
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn fill_terminal_user_token(
         &mut self,
         _username: &str,
@@ -4263,6 +4404,7 @@ impl Connection {
                 );
                 // Terminal OS login is sensitive. Close this connection instead of keeping it
                 // alive for retries on the same socket after a rate-limit block.
+                self.sent_final_message = true;
                 return Some(false);
             }
             TerminalAuthorizationMode::OsLogin {
@@ -4279,9 +4421,12 @@ impl Connection {
             TerminalAuthorizationMode::SessionUser => FailureScope::Default,
         };
 
-        let username = normalized_username;
-        let password = self.lr.os_login.password.clone();
+        #[cfg(target_os = "linux")]
+        let terminal_login_error = linux_terminal::fill_token(&mut self.terminal_user_token).await;
+        #[cfg(not(target_os = "linux"))]
         let terminal_login_error = {
+            let username = normalized_username;
+            let password = self.lr.os_login.password.clone();
             #[cfg(target_os = "windows")]
             {
                 // Concurrency gate for terminal OS login with credentials, to prevent brute-force attacks.
@@ -4326,6 +4471,15 @@ impl Connection {
             } else {
                 "Terminal session-user authorization"
             };
+            #[cfg(target_os = "linux")]
+            hbb_common::throttled_log!(
+                linux_terminal::LOG_INTERVAL,
+                warn,
+                "{auth_context} failed: ip={} conn_id={} scope={failure_scope:?} msg='{msg}'",
+                self.ip,
+                self.inner.id()
+            );
+            #[cfg(not(target_os = "linux"))]
             log::warn!(
                 "{} failed: ip={} conn_id={} scope={:?} msg='{}'",
                 auth_context,
@@ -5165,8 +5319,40 @@ impl Connection {
         }
     }
 
+    // Return while pending instead of awaiting here: the connection must keep
+    // processing remote input and video while its timer polls for completion.
+    #[cfg(windows)]
+    fn poll_privacy_preparation(
+        &mut self,
+        impl_key: &str,
+    ) -> ResultType<std::task::Poll<Option<u32>>> {
+        use hbb_common::tokio::sync::oneshot::error::TryRecvError;
+        use std::task::Poll;
+        if matches!(&self.privacy_preparation, Some((key, _)) if key != impl_key) {
+            self.privacy_preparation = None;
+        }
+        if let Some((_, receiver)) = self.privacy_preparation.as_mut() {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return Ok(Poll::Pending),
+                Err(error) => Err(error.into()),
+            };
+            self.privacy_preparation = None;
+            return result.map(Poll::Ready);
+        }
+        self.privacy_preparation = privacy_mode::prepare_virtual_display(impl_key, self.inner.id)?
+            .map(|receiver| (impl_key.to_owned(), receiver));
+        Ok(if self.privacy_preparation.is_some() {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        })
+    }
+
     async fn turn_on_privacy(&mut self, impl_key: String) {
         if !self.is_authed_remote_conn() || !self.privacy_mode {
+            #[cfg(windows)]
+            self.privacy_preparation.take();
             let msg_out = crate::common::make_privacy_mode_msg(
                 back_notification::PrivacyModeState::PrvOnFailedDenied,
                 impl_key,
@@ -5174,6 +5360,28 @@ impl Connection {
             self.send(msg_out).await;
             return;
         }
+
+        #[cfg(windows)]
+        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
+            Ok(std::task::Poll::Pending) => return,
+            Ok(std::task::Poll::Ready(display)) => display,
+            Err(error) => {
+                const LOG_INTERVAL: Duration = Duration::from_secs(1);
+                hbb_common::throttled_log!(
+                    LOG_INTERVAL,
+                    error,
+                    "Failed to prepare privacy mode: {}",
+                    error
+                );
+                self.send(crate::common::make_privacy_mode_msg_with_details(
+                    back_notification::PrivacyModeState::PrvOnFailed,
+                    error.to_string(),
+                    impl_key,
+                ))
+                .await;
+                return;
+            }
+        };
 
         let msg_out = if !privacy_mode::is_privacy_mode_supported() {
             crate::common::make_privacy_mode_msg_with_details(
@@ -5197,7 +5405,13 @@ impl Connection {
                 }
             }
 
-            let turn_on_res = privacy_mode::turn_on_privacy(&impl_key, self.inner.id).await;
+            let turn_on_res = privacy_mode::turn_on_privacy(
+                &impl_key,
+                self.inner.id,
+                #[cfg(windows)]
+                prepared_display,
+            )
+            .await;
             match turn_on_res {
                 Some(Ok(res)) => {
                     if res {
@@ -5256,6 +5470,17 @@ impl Connection {
     }
 
     async fn turn_off_privacy(&mut self, impl_key: String) {
+        #[cfg(windows)]
+        if self.privacy_preparation.take().is_some() && !privacy_mode::is_in_privacy_mode() {
+            // The worker cleans up preparation. Restoring an inactive Mode 2 here
+            // would unplug all virtual displays and race that cleanup.
+            self.send(crate::common::make_privacy_mode_msg(
+                back_notification::PrivacyModeState::PrvOffSucceeded,
+                impl_key,
+            ))
+            .await;
+            return;
+        }
         let msg_out = if !privacy_mode::is_privacy_mode_supported() {
             crate::common::make_privacy_mode_msg_with_details(
                 back_notification::PrivacyModeState::PrvNotSupported,
@@ -5306,6 +5531,8 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(windows)]
+        self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -5342,6 +5569,15 @@ impl Connection {
         }
     }
 
+    fn should_wait_for_peer_close(&self, is_kcp: bool, manual_disconnect: bool) -> bool {
+        // The controller or relay may still be writing when an active session is disconnected.
+        let wait_for_manual_close = manual_disconnect
+            && self.authorized
+            && matches!(self.stream, Stream::Tcp(_) | Stream::WebSocket(_));
+        // Dropping WebRTC or KCP can discard a queued final message.
+        self.sent_final_message && (is_kcp || self.stream.is_webrtc() || wait_for_manual_close)
+    }
+
     // The `reason` should be consistent with `check_if_retry` if not empty
     async fn send_close_reason_no_retry(&mut self, reason: &str) {
         let mut misc = Misc::new();
@@ -5352,7 +5588,10 @@ impl Connection {
         }
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
-        self.send(msg_out).await;
+        match self.stream.send(&msg_out).await {
+            Ok(()) => self.sent_final_message = true,
+            Err(err) => log::debug!("Failed to send CloseReason: {err}"),
+        }
         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
     }
 
@@ -6761,7 +7000,7 @@ impl Default for PortableState {
     }
 }
 
-impl Drop for Connection {
+impl Drop for Connection<'_> {
     fn drop(&mut self) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
@@ -7237,6 +7476,109 @@ mod test {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
     }
 
+    #[tokio::test]
+    async fn tcp_upload_receives_manual_disconnect_reason() {
+        use hbb_common::{bytes::Bytes, futures::stream};
+
+        let reason = "Closed manually by the peer";
+        let block = fs::new_block(FileTransferBlock {
+            data: vec![0; 128 * 1024].into(),
+            ..Default::default()
+        });
+        let upload_block = Bytes::from(block.write_to_bytes().unwrap());
+
+        // A queued close reason can beat the reset even without the wait. Exercise several connections.
+        for _ in 0..4 {
+            let (mut controlled, mut controller, _) = stalled_incoming().await;
+            let block = &block;
+            let host = async move {
+                controlled.next().await.unwrap().unwrap();
+                controlled.send(block).await.unwrap();
+                let close = misc_msg(|m| m.set_close_reason(reason.into()));
+                controlled.send(&close).await.unwrap();
+                wait_for_peer_close(&mut controlled, false).await;
+            };
+            let upload_block = upload_block.clone();
+            let client = async move {
+                let Stream::Tcp(tcp) = &mut controller else {
+                    unreachable!("expected loopback TCP");
+                };
+                let (writer, mut reader) = (&mut tcp.0).split();
+                let upload = stream::repeat(upload_block).map(Ok).forward(writer);
+                let receive = async {
+                    reader.next().await.unwrap().unwrap(); // File data queued ahead of CloseReason.
+                    let frame = reader
+                        .next()
+                        .await
+                        .expect("EOF before CloseReason")
+                        .unwrap();
+                    let message = Message::parse_from_bytes(&frame).unwrap();
+                    assert_eq!(message.misc().close_reason(), reason);
+                };
+                tokio::select! {
+                    result = upload => panic!("upload ended before CloseReason: {result:?}"),
+                    () = receive => {}
+                }
+            };
+            timeout(5_000, async { tokio::join!(host, client) })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn webrtc_controller_receives_manual_disconnect_reason() {
+        use hbb_common::webrtc::WebRTCStream;
+
+        let (mut controller, mut controlled) = timeout(30_000, async {
+            let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+            let offer = offerer.get_local_endpoint().await.unwrap();
+            let answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+            let answer = answerer.get_local_endpoint().await.unwrap();
+            offerer.set_remote_endpoint(&answer).await.unwrap();
+            (Stream::WebRTC(offerer), Stream::WebRTC(answerer))
+        })
+        .await
+        .expect("WebRTC setup timed out");
+
+        let reason = "Closed manually by the peer";
+        let message = misc_msg(|m| m.set_close_reason(reason.into()));
+        let ping = msg(|m| m.set_test_delay(TestDelay::new()));
+        controller.send(&ping).await.unwrap();
+        controlled.send(&message).await.unwrap();
+        let reader = tokio::spawn(async move {
+            time::sleep(Duration::from_millis(100)).await;
+            let frame = controller.next_timeout(3000).await.expect("close reason");
+            Message::parse_from_bytes(&frame.unwrap()).unwrap()
+        });
+        wait_for_peer_close(&mut controlled, false).await;
+        drop(controlled);
+        assert_eq!(reader.await.unwrap().misc().close_reason(), reason);
+    }
+
+    #[tokio::test]
+    async fn kcp_controller_receives_manual_disconnect_reason() {
+        let ((_controller_guard, mut controller), (controlled_guard, mut controlled)) =
+            crate::kcp_stream::tests::establish().await;
+        let reason = "Closed manually by the peer";
+        let sender = tokio::spawn(async move {
+            let message = misc_msg(|m| m.set_close_reason(reason.into()));
+            controlled.send(&message).await.unwrap();
+            wait_for_peer_close(&mut controlled, true).await;
+            drop(controlled);
+            drop(controlled_guard);
+        });
+        let frame = controller
+            .next_timeout(3000)
+            .await
+            .expect("close reason")
+            .unwrap();
+        let message = Message::parse_from_bytes(&frame).unwrap();
+        assert_eq!(message.misc().close_reason(), reason);
+        drop(controller);
+        sender.await.unwrap();
+    }
+
     #[test]
     fn test_ip_whitelist_entries_ignore_spaces_around_them() {
         let entries = ip_whitelist_entries("192.168.1.0/24, 10.0.0.1 ");
@@ -7281,7 +7623,7 @@ mod test {
             .await
             .unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let controller = hbb_common::socket_client::connect_tcp(host, 3000)
+        let controller = hbb_common::socket_client::connect_tcp_local(host, None, 3000)
             .await
             .unwrap();
         let (accepted, addr) = listener.accept().await.unwrap();
