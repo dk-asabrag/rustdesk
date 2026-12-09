@@ -1,0 +1,21 @@
+name: Build 1.5.5
+on:
+  push:
+    branches: [sync/upstream-1.5.5]
+permissions:
+  contents: read
+concurrency:
+  group: release-staging-upstream-1.5.5
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'dk-asabrag/rustdesk'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: 'staging-1.5.5-upstream'
+      release-name: '1.5.5'
+      publish-update-metadata: true
